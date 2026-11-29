@@ -82,22 +82,18 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     private static native void nativeImportArchiveOutput(String path);
     private static native void nativeImportDone(int result);
     private static native void nativeImportDetail(String what);  // (a failure's cause, shown under it)
-    private static String ncaHeaderFingerprint(File header) throws IOException {
+    private static String ncaHeaderFingerprint(byte[] header) throws IOException {
         try {
-            java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
-            try (java.io.InputStream input = new java.io.FileInputStream(header)) {
-                byte[] buffer = new byte[4096];
-                int n;
-                while ((n = input.read(buffer)) != -1) digest.update(buffer, 0, n);
-            }
-            return android.util.Base64.encodeToString(digest.digest(), android.util.Base64.NO_WRAP);
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(header);
+            return android.util.Base64.encodeToString(digest, android.util.Base64.NO_WRAP);
         } catch (java.security.NoSuchAlgorithmException e) {
             throw new IOException("SHA-256 is unavailable.", e);
         }
     }
 
-    private static native String nativeExtractNca(String ncaPath, String keysPath, String ticketDir, String exefsDir, String romfsPath, int mode, String basePath, boolean image);
-    private static native int nativeNcaKind(String ncaPath, String keysPath);
+    // The NCA is read where it lies in the picked NSP/XCI (descriptor + range): no copy of it. baseFd < 0: no base (mode 2 needs one)
+    private static native String nativeExtractNcaFd(int fd, long offset, long size, String keysPath, String ticketDir, String exefsDir, String romfsPath, int mode, int baseFd, long baseOffset, long baseSize, boolean image);
+    private static native int nativeNcaKindFd(int fd, long offset, long size, String keysPath);
     private native String nativeBuildRomfs(String[] paths, long[] sizes);
     private static native boolean nativeCheckRomfs(int version, String[] paths, String versionTxt);
     private static native boolean nativeCheckRomfsImage(int version, int fd);  // (fd: closed by the native side)
@@ -635,6 +631,144 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     // SDL synchronizes on the Activity when its surface changes. Keep lengthy imports off that monitor.
     private static final Object IMPORT_LOCK = new Object();
 
+    /** A picked NSP/XCI. Read in place through its descriptor; only a provider that cannot seek gets a staged copy. */
+    private static final class Source implements java.io.Closeable {
+        final String name;
+        final android.os.ParcelFileDescriptor pfd;
+        final File staged;
+
+        Source(String name, android.os.ParcelFileDescriptor pfd, File staged) {
+            this.name = name;
+            this.pfd = pfd;
+            this.staged = staged;
+        }
+
+        int fd() { return pfd.getFd(); }
+
+        @Override public void close() {
+            try { pfd.close(); } catch (IOException ignored) {}
+            if (staged != null) staged.delete();
+        }
+    }
+
+    /** An NCA of interest inside a Source. kind: 0 base, 1 update, 2 DLC data pack, 3 DLC unlock. */
+    private static final class SwitchNca {
+        final Source source;
+        final SwitchContainerInspector.Entry entry;
+        final int kind;
+
+        SwitchNca(Source source, SwitchContainerInspector.Entry entry, int kind) {
+            this.source = source;
+            this.entry = entry;
+            this.kind = kind;
+        }
+    }
+
+    private String displayName(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, new String[] {android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst() && c.getString(0) != null) return c.getString(0);
+        } catch (Exception ignored) {}
+        String last = uri.getLastPathSegment();
+        return last != null ? last : uri.toString();
+    }
+
+    private long providerSize(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, new String[] {android.provider.OpenableColumns.SIZE}, null, null, null)) {
+            if (c != null && c.moveToFirst() && !c.isNull(0)) return c.getLong(0);
+        } catch (Exception ignored) {}
+        return -1;
+    }
+
+    private Source openSource(Uri uri, File work, int index) throws IOException {
+        String name = displayName(uri);
+        android.os.ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");
+        if (pfd == null) throw new ImportError(R.string.import_err_open, name);
+        if (SwitchContainerInspector.seekableSize(pfd) >= 0) return new Source(name, pfd, null);
+
+        // This provider hands out a stream, not a file (a cloud or network folder): copy it once, if the room is there.
+        try { pfd.close(); } catch (IOException ignored) {}
+        long expected = providerSize(uri);
+        long free = new android.os.StatFs(work.getPath()).getAvailableBytes();
+        if (expected > 0 && expected > free - (512L << 20))
+            throw new ImportError(R.string.import_err_space_copy, name, android.text.format.Formatter.formatFileSize(this, expected),
+                    android.text.format.Formatter.formatFileSize(this, free));
+        nativeImportArchiveStage(getString(R.string.import_stage_copying, name));
+        File staged = new File(work, "stream-" + index + ".bin");
+        try (InputStream in = getContentResolver().openInputStream(uri); OutputStream out = new FileOutputStream(staged)) {
+            if (in == null) throw new ImportError(R.string.import_err_open, name);
+            byte[] buf = new byte[1 << 20];
+            long copied = 0, reported = 0;
+            for (int n; (n = in.read(buf)) > 0; ) {
+                out.write(buf, 0, n);
+                copied += n;
+                if (copied - reported >= (16L << 20)) {
+                    nativeImportProgress(copied, expected > 0 ? expected : copied);
+                    reported = copied;
+                }
+            }
+        } catch (IOException e) {
+            staged.delete();
+            throw e;
+        }
+        return new Source(name, android.os.ParcelFileDescriptor.open(staged, android.os.ParcelFileDescriptor.MODE_READ_ONLY), staged);
+    }
+
+    private static String names(List<SwitchNca> list) {
+        java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
+        for (SwitchNca n : list) out.add(n.source.name);
+        return android.text.TextUtils.join(", ", out);
+    }
+
+    private static List<SwitchNca> ofKind(List<SwitchNca> all, int kind) {
+        List<SwitchNca> out = new ArrayList<>();
+        for (SwitchNca n : all) if (n.kind == kind) out.add(n);
+        return out;
+    }
+
+    /**
+     * One pass over each picked archive: tickets copied out (they are tiny), every NCA classified from its own header,
+     * read in place. Copies of one NCA across files count once.
+     */
+    private List<SwitchNca> scanArchives(List<Source> sources, File keys, File ticketsDir) throws IOException {
+        List<SwitchNca> found = new ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (Source source : sources) {
+            SwitchContainerInspector.Archive archive = SwitchContainerInspector.scan(source.pfd);
+            for (SwitchContainerInspector.Entry ticket : archive.tickets)
+                SwitchContainerInspector.copyTicket(source.pfd, archive, ticketsDir, ticket);
+            for (SwitchContainerInspector.Entry nca : archive.ncas) {
+                int kind = nativeNcaKindFd(source.fd(), nca.offset, nca.size, keys.getAbsolutePath());
+                if (kind == -2) throw new ImportError(R.string.import_err_header, source.name);
+                if (kind < 0 || kind > 3) continue;
+                if (seen.add(ncaHeaderFingerprint(SwitchContainerInspector.readHeader(source.pfd, archive, nca))))
+                    found.add(new SwitchNca(source, nca, kind));
+            }
+        }
+        return found;
+    }
+
+    /** Extracts the BOTW DLC data pack and installs it. null when installed, else why not (already in the user's language). */
+    private String installDlcPack(SwitchNca pack, File keys, File ticketsDir, File work, File root) {
+        File image = new File(work, "aoc.bin.part"), exefs = new File(work, "dlc-exefs");
+        try {
+            if (pack.entry.size > new android.os.StatFs(root.getPath()).getAvailableBytes()) return getString(R.string.import_err_dlc_space);
+            if (!exefs.isDirectory() && !exefs.mkdirs()) return getString(R.string.import_err_workdir);
+            nativeImportArchiveStage(getString(R.string.import_stage_dlc));
+            String info = nativeExtractNcaFd(pack.source.fd(), pack.entry.offset, pack.entry.size, keys.getAbsolutePath(),
+                    ticketsDir.getAbsolutePath(), exefs.getAbsolutePath(), image.getAbsolutePath(), 1, -1, 0, 0, true);
+            if (info != null && info.startsWith("KEY|")) return getString(R.string.import_err_key, info.substring(4));
+            if (info != null && info.startsWith("RIGHTS|")) return getString(R.string.import_err_dlc_rights);
+            if (info != null && info.startsWith("ERROR|")) return info.substring(6);
+            if (info == null || !info.startsWith("OK|")) return getString(R.string.import_err_dlc_extract);
+            if (!image.isFile()) return getString(R.string.import_err_dlc_image);
+            nativeImportLog("DLC F001 data NCA extracted; validating image.");
+            return nativeInstallDlcImage(image.getAbsolutePath());
+        } finally {
+            image.delete();
+            deleteTree(exefs);
+        }
+    }
+
     private void importSwitchArchive(List<Uri> uris) {
         synchronized (IMPORT_LOCK) { importSwitchArchiveLocked(uris); }
     }
@@ -643,105 +777,71 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         File root = getExternalFilesDir(null);
         File work = root == null ? null : new File(root, "switch-import-work");
         boolean nativeStarted = false, completed = false;
+        List<Source> sources = new ArrayList<>();
         try {
             File keys = prodKeysFile();
-            if (!keys.isFile()) throw new IOException("Choose your prod.keys first. It will be kept in the app's private storage.");
-            if (work == null) throw new IOException("The app's game-data storage is unavailable.");
+            if (!keys.isFile()) throw new ImportError(R.string.import_err_no_keys);
+            if (work == null) throw new ImportError(R.string.import_err_storage);
             nativeImportLog("Game import started: " + uris.size() + " archive(s) selected.");
             nativeImportLooking();
             nativeStarted = true;
             BuildService.start(this);
             BuildService.progress(this, 0);
             deleteTree(work);
-            File ncasDir = new File(work, "nca");
+            File ticketsDir = new File(work, "tickets");
             File candidate = new File(work, "candidate");
             File ready = new File(work, "ready");
-            if (!work.mkdirs()) throw new IOException("Could not create temporary import storage.");
+            if (!work.mkdirs()) throw new ImportError(R.string.import_err_workdir);
 
-            File baseNca = new File(work, "base.nca"), updateNca = new File(work, "update.nca");
-            final int[] identified = {-1};
-            nativeImportArchiveStage("Reading the selected game archives...");
-            int[] counts = new int[4];
-            java.util.Set<String> seenHeaders = new java.util.HashSet<>();
-            for (Uri uri : uris) {
-                try (android.os.ParcelFileDescriptor input = getContentResolver().openFileDescriptor(uri, "r")) {
-                    if (input == null) throw new IOException("Android could not open a selected NSP/XCI.");
-                    SwitchContainerInspector.processNcas(input, ncasDir, header -> {
-                        int kind = nativeNcaKind(header.getAbsolutePath(), keys.getAbsolutePath());
-                        if (kind == -2) throw new IOException("Could not read an NCA header; check header_key in prod.keys and the selected archive.");
-                        if (kind >= 0 && kind < counts.length && seenHeaders.add(ncaHeaderFingerprint(header))) counts[kind]++;
-                        return false;
-                    }, nca -> false, null);
-                }
-            }
-            nativeImportLog("Archive contents: " + counts[0] + " base program(s), " + counts[1] +
-                    " update program(s), " + counts[2] + " DLC data pack(s), " + counts[3] + " DLC unlock(s).");
-            if (counts[0] == 0) throw new IOException("The base game NSP/XCI is required, including when installing an update.");
-            if (counts[0] > 1 || counts[1] > 1)
-                throw new IOException("More than one base or update program was found. Select one base and one update version.");
-            if (uris.size() > 1 && counts[1] == 0)
-                throw new IOException("No BOTW update program was found in the selected files. The previous game was kept.");
-            seenHeaders.clear();
-            for (Uri uri : uris) {
-                try (android.os.ParcelFileDescriptor input = getContentResolver().openFileDescriptor(uri, "r")) {
-                    if (input == null) throw new IOException("Android could not open a selected NSP/XCI.");
-                    SwitchContainerInspector.processNcas(input, ncasDir, header -> {
-                        int kind = nativeNcaKind(header.getAbsolutePath(), keys.getAbsolutePath());
-                        if (kind == -2) throw new IOException("Could not read an NCA header; check header_key in prod.keys and the selected archive.");
-                        identified[0] = kind;
-                        return (kind == 0 || kind == 1) && seenHeaders.add(ncaHeaderFingerprint(header));
-                    }, nca -> {
-                        int kind = identified[0];
-                        File dest = kind == 0 ? baseNca : kind == 1 ? updateNca : null;
-                        if (dest != null) {
-                            if (dest.exists()) throw new IOException("More than one " + (kind == 0 ? "base" : "update") + " program was found; select one version.");
-                            if (!nca.renameTo(dest)) throw new IOException("Could not stage the game NCA.");
-                        }
-                        return false;
-                    }, BOTWRecompAndroidActivity::nativeImportProgress);
-                }
-            }
-            if (!baseNca.isFile()) throw new IOException("The base game NSP/XCI is required, including when installing an update.");
-            if (uris.size() > 1 && !updateNca.isFile())
-                throw new IOException("No BOTW update program was found in the selected files. The previous game was kept.");
-            nativeImportLog("Game archive scan: base found, update " + (updateNca.isFile() ? "found." : "not found; importing base only."));
-            long inputBytes = baseNca.length() + (updateNca.isFile() ? updateNca.length() : 0);
+            nativeImportArchiveStage(getString(R.string.import_stage_reading));
+            for (int i = 0; i < uris.size(); i++) sources.add(openSource(uris.get(i), work, i));
+            List<SwitchNca> found = scanArchives(sources, keys, ticketsDir);
+            List<SwitchNca> bases = ofKind(found, 0), updates = ofKind(found, 1), packs = ofKind(found, 2);
+            nativeImportLog("Archive contents: " + bases.size() + " base program(s), " + updates.size() + " update program(s), " +
+                    packs.size() + " DLC data pack(s), " + ofKind(found, 3).size() + " DLC unlock(s).");
+            if (bases.isEmpty()) throw new ImportError(R.string.import_err_no_base);
+            if (bases.size() > 1) throw new ImportError(R.string.import_err_multi_base, names(bases));
+            if (updates.size() > 1) throw new ImportError(R.string.import_err_multi_update, names(updates));
+            // several files picked, and none brings an update or a DLC: an update meant to be installed is missing
+            if (uris.size() > 1 && updates.isEmpty() && packs.isEmpty()) throw new ImportError(R.string.import_err_no_update);
+            SwitchNca base = bases.get(0), update = updates.isEmpty() ? null : updates.get(0);
+            SwitchNca main = update != null ? update : base;
+            nativeImportLog("Game archive scan: base found, update " + (update != null ? "found." : "not found; importing base only."));
+
+            // The NCAs stay in the picked files: the room needed is the game image written from them.
+            long inputBytes = base.entry.size + (update != null ? update.entry.size : 0);
             long free = new android.os.StatFs(root.getPath()).getAvailableBytes();
             long required = inputBytes > Long.MAX_VALUE - (512L << 20) ? Long.MAX_VALUE : inputBytes + (512L << 20);
-            if (free < required) throw new IOException("Not enough free space for extraction and the game image. Estimated additional space: " +
-                    android.text.format.Formatter.formatFileSize(this, required) + "; available: " +
-                    android.text.format.Formatter.formatFileSize(this, free));
+            if (free < required) throw new ImportError(R.string.import_err_space,
+                    android.text.format.Formatter.formatFileSize(this, required), android.text.format.Formatter.formatFileSize(this, free));
             File exefs = new File(candidate, "exefs"), image = new File(candidate, "romfs.bin");
-            if (!exefs.mkdirs()) throw new IOException("Could not create temporary extraction folders.");
-            nativeImportArchiveStage("Extracting game data; this can take several minutes...");
-            String info = nativeExtractNca((updateNca.isFile() ? updateNca : baseNca).getAbsolutePath(), keys.getAbsolutePath(),
-                    ncasDir.getAbsolutePath(), exefs.getAbsolutePath(), image.getAbsolutePath(), updateNca.isFile() ? 2 : 0,
-                    updateNca.isFile() ? baseNca.getAbsolutePath() : null, true);
+            if (!exefs.mkdirs()) throw new ImportError(R.string.import_err_workdir);
+            nativeImportArchiveStage(getString(update != null ? R.string.import_stage_extracting_update : R.string.import_stage_extracting));
+            String info = nativeExtractNcaFd(main.source.fd(), main.entry.offset, main.entry.size, keys.getAbsolutePath(),
+                    ticketsDir.getAbsolutePath(), exefs.getAbsolutePath(), image.getAbsolutePath(), update != null ? 2 : 0,
+                    update != null ? base.source.fd() : -1, update != null ? base.entry.offset : 0, update != null ? base.entry.size : 0, true);
             if (info == null || !info.startsWith("OK|")) {
-                if (info != null && info.startsWith("KEY|")) throw new IOException("prod.keys is missing " + info.substring(4) + ".");
-                if (info != null && info.startsWith("RIGHTS|")) throw new IOException("The matching title ticket is missing.");
-                throw new IOException(info != null && info.startsWith("ERROR|") ? info.substring(6) : "Could not extract the selected game.");
+                if (info != null && info.startsWith("KEY|")) throw new ImportError(R.string.import_err_key, info.substring(4));
+                if (info != null && info.startsWith("RIGHTS|")) throw new ImportError(R.string.import_err_rights);
+                if (info != null && info.startsWith("ERROR|")) throw new IOException(info.substring(6));
+                throw new ImportError(R.string.import_err_extract);
             }
-            File main = new File(exefs, "main"), npdm = new File(exefs, "main.npdm");
-            if (!main.isFile() || !npdm.isFile() || !image.isFile())
-                throw new IOException("The selected game and update did not produce a complete ExeFS and RomFS.");
+            File exe = new File(exefs, "main"), npdm = new File(exefs, "main.npdm");
+            if (!exe.isFile() || !npdm.isFile() || !image.isFile()) throw new ImportError(R.string.import_err_incomplete);
             byte[] head = new byte[0x48];
-            try (InputStream in = new FileInputStream(main)) {
+            try (InputStream in = new FileInputStream(exe)) {
                 int got = 0;
                 while (got < head.length) { int n = in.read(head, got, head.length - got); if (n <= 0) break; got += n; }
-                if (got != head.length) throw new IOException("The extracted game executable is incomplete.");
+                if (got != head.length) throw new ImportError(R.string.import_err_exe_incomplete);
             }
             int selectedVersion = nativeGameVersion(head);
-            if (selectedVersion == 0) throw new IOException("The extracted game version is not supported.");
+            if (selectedVersion == 0) throw new ImportError(R.string.import_err_version);
             nativeImportLog("Extracted game version: " + selectedVersion + ".");
-            if (updateNca.isFile() && selectedVersion == 100)
-                throw new IOException("The selected update produced the 1.0.0 executable. The previous game was kept.");
+            if (update != null && selectedVersion == 100) throw new ImportError(R.string.import_err_update_is_100);
             int imageFd = android.os.ParcelFileDescriptor.open(image, android.os.ParcelFileDescriptor.MODE_READ_ONLY).detachFd();
-            if (!nativeCheckRomfsImage(selectedVersion, imageFd))
-                throw new IOException("The extracted RomFS does not match the game executable, or is incomplete.");
+            if (!nativeCheckRomfsImage(selectedVersion, imageFd)) throw new ImportError(R.string.import_err_romfs_mismatch);
             if (!ready.mkdirs() || !exefs.renameTo(new File(ready, "exefs")) || !image.renameTo(new File(ready, "romfs.bin")))
-                throw new IOException("Could not stage the extracted game files.");
-            deleteTree(ncasDir);  // one NCA at a time was staged and deleted while scanning the archive
+                throw new ImportError(R.string.import_err_stage);
             File readyExefs = new File(ready, "exefs"), readyImage = new File(ready, "romfs.bin");
             nativeImportArchiveOutput(ready.getAbsolutePath());
             int moviesFd = android.os.ParcelFileDescriptor.open(readyImage, android.os.ParcelFileDescriptor.MODE_READ_ONLY).detachFd();
@@ -752,15 +852,21 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             if (!readyExefs.renameTo(new File(dest, "exefs")) ||
                     !readyImage.renameTo(new File(dest, "romfs.bin")) ||
                     !new File(ready, "romfs").renameTo(new File(dest, "romfs")))
-                throw new IOException("Could not move the finished game data into its installation folder.");
+                throw new ImportError(R.string.import_err_install);
             nativeImportLog("Game data installed for version " + selectedVersion + "; starting setup.");
+
+            // A DLC pack picked with the game: installed now, from the same files. Its failure leaves the game imported.
+            if (!packs.isEmpty()) {
+                String why = installDlcPack(packs.get(0), keys, ticketsDir, work, root);
+                if (why == null) { nativeImportLog("DLC image installed."); nativeDlcDone(DLC_INSTALLED, ""); }
+                else { nativeImportLog("DLC install failed: " + why); nativeDlcDone(DLC_FAILED, why); }
+            }
             BuildService.progress(this, 100);
             nativeImportDone(0);  // the existing setup now builds/loads the game code as usual
             completed = true;
-            return;
         } catch (Exception e) {
             Log.e(TAG, "NSP/XCI import", e);
-            String detail = e.getMessage() == null ? e.toString() : e.getMessage();
+            String detail = ImportError.describe(this, e);
             nativeImportLog("Game archive import failed: " + detail);
             if (nativeStarted) {
                 nativeImportDetail(detail);
@@ -769,6 +875,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
                 runOnUiThread(() -> showSwitchImportResult(detail));
             }
         } finally {
+            for (Source source : sources) source.close();
             romfsPaths.clear();
             if (work != null) deleteTree(work);
             if (nativeStarted && !completed) BuildService.stop(this);
@@ -783,68 +890,45 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         File root = getExternalFilesDir(null);
         File work = root == null ? null : new File(root, "switch-dlc-import-work");
         boolean nativeStarted = false;
+        Source source = null;
         try {
             File keys = prodKeysFile();
-            if (!keys.isFile()) throw new IOException("Choose prod.keys first.");
-            if (work == null) throw new IOException("The app's game-data storage is unavailable.");
+            if (!keys.isFile()) throw new ImportError(R.string.import_err_no_keys);
+            if (work == null) throw new ImportError(R.string.import_err_storage);
             nativeImportLog("DLC archive import started.");
             nativeImportLooking();
             nativeStarted = true;
             BuildService.start(this);
-            nativeImportArchiveStage("Reading the selected game archives...");
+            nativeImportArchiveStage(getString(R.string.import_stage_reading));
             deleteTree(work);
-            File ncas = new File(work, "nca"), exefs = new File(work, "exefs"), image = new File(work, "aoc.bin.part");
-            if (!exefs.mkdirs()) throw new IOException("Could not create temporary DLC storage.");
-            final String[] error = {"The archive does not contain the BOTW DLC pack 01007EF00011F001."};
-            final boolean[] found = {false};
-            final boolean[] unlockFound = {false};
-            try (android.os.ParcelFileDescriptor input = getContentResolver().openFileDescriptor(uri, "r")) {
-                if (input == null) throw new IOException("Android could not open the selected archive.");
-                SwitchContainerInspector.processNcas(input, ncas, header -> {
-                    int kind = nativeNcaKind(header.getAbsolutePath(), keys.getAbsolutePath());
-                    if (kind == -2) throw new IOException("Could not read an NCA header; check header_key in prod.keys and the selected archive.");
-                    if (kind == 3) {
-                        unlockFound[0] = true;
-                        error[0] = "This archive contains the F002 unlock. First install the larger DLC pack (F001).";
-                    }
-                    return kind == 2;
-                }, nca -> {
-                    long free = new android.os.StatFs(root.getPath()).getAvailableBytes();
-                    if (nca.length() > free) throw new IOException("Not enough free space for the DLC image.");
-                    nativeImportArchiveStage("Extracting game data; this can take several minutes...");
-                    String info = nativeExtractNca(nca.getAbsolutePath(), keys.getAbsolutePath(), ncas.getAbsolutePath(),
-                            exefs.getAbsolutePath(), image.getAbsolutePath(), 1, null, true);
-                    if (info != null && info.startsWith("KEY|")) error[0] = "prod.keys is missing " + info.substring(4) + ".";
-                    else if (info != null && info.startsWith("RIGHTS|")) error[0] = "The matching DLC ticket is missing.";
-                    else if (info != null && info.startsWith("ERROR|")) error[0] = info.substring(6);
-                    if (info != null && info.startsWith("OK|")) {
-                        if (!image.isFile()) throw new IOException("The DLC image was not written.");
-                        found[0] = true;
-                        return true;
-                    }
-                    return false;
-                }, BOTWRecompAndroidActivity::nativeImportProgress);
+            File ticketsDir = new File(work, "tickets");
+            if (!work.mkdirs()) throw new ImportError(R.string.import_err_workdir);
+            source = openSource(uri, work, 0);
+            List<SwitchNca> found = scanArchives(java.util.Collections.singletonList(source), keys, ticketsDir);
+            List<SwitchNca> packs = ofKind(found, 2);
+            boolean unlockFound = !ofKind(found, 3).isEmpty();
+            if (packs.isEmpty()) {
+                if (unlockFound && nativeHasDlcImage()) {
+                    nativeImportLog("DLC F002 selected; F001 image is already installed and both add-ons are exposed by the runtime.");
+                    nativeDlcDone(DLC_INSTALLED, "");
+                    runOnUiThread(() -> showSwitchImportResult(getString(R.string.import_dlc_unlock_installed)));
+                    return;
+                }
+                throw new ImportError(unlockFound ? R.string.import_err_dlc_unlock_only : R.string.import_err_no_dlc);
             }
-            if (!found[0] && unlockFound[0] && nativeHasDlcImage()) {
-                nativeImportLog("DLC F002 selected; F001 image is already installed and both add-ons are exposed by the runtime.");
-                nativeDlcDone(DLC_INSTALLED, "");
-                runOnUiThread(() -> showSwitchImportResult("DLC F001 is already installed. The app makes both DLCs available; the F002 file does not need a separate installation."));
-                return;
-            }
-            if (!found[0]) throw new IOException(error[0]);
-            nativeImportLog("DLC F001 data NCA extracted; validating image.");
-            String failed = nativeInstallDlcImage(image.getAbsolutePath());
+            String failed = installDlcPack(packs.get(0), keys, ticketsDir, work, root);
             if (failed != null) throw new IOException(failed);
             nativeImportLog("DLC image installed.");
             nativeDlcDone(DLC_INSTALLED, "");
-            runOnUiThread(() -> showSwitchImportResult("DLC installed. Use an updated game version (1.6.0 or newer) to access both DLCs."));
+            runOnUiThread(() -> showSwitchImportResult(getString(R.string.import_dlc_done)));
         } catch (Exception e) {
             Log.e(TAG, "DLC archive import", e);
-            String why = e.getMessage() == null ? e.toString() : e.getMessage();
+            String why = ImportError.describe(this, e);
             nativeImportLog("DLC archive import failed: " + why);
             nativeDlcDone(DLC_FAILED, why);
             runOnUiThread(() -> showSwitchImportResult(why));
         } finally {
+            if (source != null) source.close();
             if (work != null) deleteTree(work);
             if (nativeStarted) { nativeImportDone(1); BuildService.stop(this); }
         }

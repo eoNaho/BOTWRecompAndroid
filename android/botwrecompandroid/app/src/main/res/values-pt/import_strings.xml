@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="import_stage_reading">Lendo os arquivos do jogo selecionados...</string>
+    <string name="import_stage_extracting">Extraindo os dados do jogo; isso pode levar vários minutos...</string>
+    <string name="import_stage_extracting_update">Extraindo o jogo com a atualização aplicada; isso pode levar vários minutos...</string>
+    <string name="import_stage_dlc">Instalando a DLC dos mesmos arquivos...</string>
+    <string name="import_stage_copying">Copiando %1$s: o provedor desse arquivo não permite leitura direta...</string>
+
+    <string name="import_err_unrecognized">Arquivo não reconhecido. Era esperado um NSP ou XCI do jogo.</string>
+    <string name="import_err_no_secure">O XCI não tem partição secure.</string>
+    <string name="import_err_compressed">Este arquivo é comprimido (NSZ/XCZ) e não pode ser lido diretamente. Descomprima-o para NSP/XCI antes (por exemplo, com a ferramenta NSZ).</string>
+    <string name="import_err_no_nca">Nenhum arquivo NCA foi encontrado no arquivo selecionado.</string>
+    <string name="import_err_no_keys">Escolha primeiro o seu prod.keys. Ele fica guardado no armazenamento privado do app.</string>
+    <string name="import_err_storage">O armazenamento de dados do jogo do app não está disponível.</string>
+    <string name="import_err_workdir">Não foi possível criar o armazenamento temporário da importação.</string>
+    <string name="import_err_open">O Android não conseguiu abrir %1$s.</string>
+    <string name="import_err_header">Não foi possível ler o cabeçalho de um NCA em %1$s. Confira o header_key no prod.keys e o arquivo selecionado.</string>
+    <string name="import_err_no_base">O NSP/XCI do jogo base é obrigatório, inclusive ao instalar uma atualização.</string>
+    <string name="import_err_multi_base">Mais de um jogo base foi encontrado (%1$s). Selecione apenas um.</string>
+    <string name="import_err_multi_update">Mais de uma atualização foi encontrada (%1$s). Selecione apenas uma versão de atualização.</string>
+    <string name="import_err_no_update">Nenhuma atualização do BOTW foi encontrada nos arquivos selecionados. O jogo anterior foi mantido.</string>
+    <string name="import_err_space">Sem espaço livre suficiente para a extração e a imagem do jogo. Espaço adicional estimado: %1$s; disponível: %2$s.</string>
+    <string name="import_err_space_copy">%1$s não pode ser lido no lugar e precisaria de %2$s livres para ser copiado antes; disponível: %3$s. Copie-o para o armazenamento local e selecione-o lá.</string>
+    <string name="import_err_key">Falta %1$s no prod.keys.</string>
+    <string name="import_err_rights">Falta o ticket do título correspondente.</string>
+    <string name="import_err_extract">Não foi possível extrair o jogo selecionado.</string>
+    <string name="import_err_incomplete">O jogo e a atualização selecionados não produziram um ExeFS e um RomFS completos.</string>
+    <string name="import_err_exe_incomplete">O executável extraído do jogo está incompleto.</string>
+    <string name="import_err_version">A versão do jogo extraído não é compatível.</string>
+    <string name="import_err_update_is_100">A atualização selecionada gerou o executável 1.0.0. O jogo anterior foi mantido.</string>
+    <string name="import_err_romfs_mismatch">O RomFS extraído não corresponde ao executável do jogo ou está incompleto.</string>
+    <string name="import_err_stage">Não foi possível preparar os arquivos extraídos do jogo.</string>
+    <string name="import_err_install">Não foi possível mover os dados do jogo para a pasta de instalação.</string>
+
+    <string name="import_err_dlc_space">Sem espaço livre suficiente para a imagem da DLC.</string>
+    <string name="import_err_dlc_rights">Falta o ticket da DLC correspondente.</string>
+    <string name="import_err_dlc_extract">Não foi possível extrair a DLC.</string>
+    <string name="import_err_dlc_image">A imagem da DLC não foi gravada.</string>
+    <string name="import_err_dlc_unlock_only">Este arquivo contém o desbloqueio F002. Instale antes o pacote maior da DLC (F001).</string>
+    <string name="import_err_no_dlc">O arquivo não contém o pacote de DLC do BOTW 01007EF00011F001.</string>
+    <string name="import_dlc_unlock_installed">A DLC F001 já está instalada. O app disponibiliza as duas DLCs; o arquivo F002 não precisa de instalação separada.</string>
+    <string name="import_dlc_done">DLC instalada. Use uma versão atualizada do jogo (1.6.0 ou mais nova) para acessar as duas DLCs.</string>
+</resources>

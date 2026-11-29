@@ -20,7 +20,7 @@ final class SwitchContainerInspector {
     private static final int MAX_TABLE_BYTES = 64 * 1024 * 1024;
     private static final int DISPLAY_LIMIT = 100;
 
-    private static final class Entry {
+    static final class Entry {
         final String name;
         final long offset, size;
 
@@ -93,37 +93,28 @@ final class SwitchContainerInspector {
         return out.toString();
     }
 
-    interface NcaProcessor {
-        /** Return true to stop after this NCA. The file is deleted as soon as this callback returns. */
-        boolean process(File nca) throws IOException;
-    }
-
-    interface NcaFilter {
-        boolean accept(File header) throws IOException;
-    }
-
-    interface CopyProgress {
-        void update(long done, long total);
-    }
-
-    /** Stream tickets first, then one NCA at a time; the complete NSP/XCI is never staged. */
-    static void processNcas(ParcelFileDescriptor descriptor, File outputDir, NcaFilter filter,
-                            NcaProcessor processor, CopyProgress progress) throws IOException {
-        final FileDescriptor fd = descriptor.getFileDescriptor();
+    /** The tickets and NCAs of an NSP, or of an XCI's secure partition, as ranges of the picked file. */
+    static final class Archive {
         final long fileSize;
-        try {
-            fileSize = Os.fstat(fd).st_size;
-        } catch (ErrnoException e) {
-            throw new IOException("Could not read the selected file: " + e.getMessage(), e);
-        }
-        if (!outputDir.isDirectory() && !outputDir.mkdirs()) throw new IOException("Could not create import working folder.");
+        final List<Entry> tickets = new ArrayList<>(), ncas = new ArrayList<>();
+
+        Archive(long fileSize) { this.fileSize = fileSize; }
+    }
+
+    /**
+     * Reads only the directory tables. Nothing is copied: the NCAs are read where they lie, through the descriptor
+     * (see switch_import_jni.c), so the import needs no disk for them.
+     */
+    static Archive scan(ParcelFileDescriptor descriptor) throws IOException {
+        final FileDescriptor fd = descriptor.getFileDescriptor();
+        final long fileSize = sizeOf(fd);
         byte[] magic = readAt(fd, 0, 4, fileSize, "container magic");
         List<Entry> entries;
         if (isMagic(magic, "PFS0")) {
             entries = readFs(fd, 0, fileSize, "PFS0").entries;
         } else {
             if (fileSize < 0x140 || !isMagic(readAt(fd, 0x100, 4, fileSize, "XCI magic"), "HEAD"))
-                throw new IOException("Unrecognized file. Expected an NSP (PFS0) or XCI (HEAD) container.");
+                throw new ImportError(R.string.import_err_unrecognized);
             ByteBuffer locator = little(readAt(fd, 0x130, 16, fileSize, "XCI partition locator"));
             long hfsOffset = locator.getLong(), hfsHeaderSize = locator.getLong();
             if (hfsOffset < 0 || hfsHeaderSize < 0 || hfsHeaderSize < 0x10 || !within(hfsOffset, hfsHeaderSize, fileSize))
@@ -132,67 +123,53 @@ final class SwitchContainerInspector {
             if (root.dataAt > hfsOffset + hfsHeaderSize) throw new IOException("The XCI root HFS0 tables exceed the declared header size.");
             Entry secure = null;
             for (Entry e : root.entries) if (e.name.equals("secure")) secure = e;
-            if (secure == null) throw new IOException("The XCI has no secure partition.");
+            if (secure == null) throw new ImportError(R.string.import_err_no_secure);
             entries = readFs(fd, secure.offset, secure.offset + secure.size, "HFS0").entries;
         }
-
+        Archive archive = new Archive(fileSize);
+        boolean compressed = false;
         for (Entry entry : entries) {
-            if (!entry.name.toLowerCase(java.util.Locale.ROOT).endsWith(".tik")) continue;
-            copyEntry(fd, fileSize, outputDir, entry, null);
+            String name = entry.name.toLowerCase(java.util.Locale.ROOT);
+            if (name.endsWith(".tik")) archive.tickets.add(entry);
+            else if (name.endsWith(".nca")) archive.ncas.add(entry);
+            else if (name.endsWith(".ncz")) compressed = true;
         }
-        int ncaCount = 0;
-        for (Entry entry : entries) {
-            if (!entry.name.toLowerCase(java.util.Locale.ROOT).endsWith(".nca")) continue;
-            ncaCount++;
-            File header = new File(outputDir, ".nca-header");
-            boolean selected;
-            try {
-                try (OutputStream out = new FileOutputStream(header)) {
-                    out.write(readAt(fd, entry.offset, (int)Math.min(entry.size, 0xc00), fileSize, "NCA header"));
-                }
-                selected = filter.accept(header);
-            } finally {
-                if (header.exists() && !header.delete()) throw new IOException("Could not remove temporary NCA header.");
-            }
-            if (!selected) continue;
-            File nca = copyEntry(fd, fileSize, outputDir, entry, progress);
-            boolean stop;
-            try {
-                stop = processor.process(nca);
-            } finally {
-                if (nca.exists() && !nca.delete()) throw new IOException("Could not remove temporary NCA " + nca.getName());
-            }
-            if (stop) return;
-        }
-        if (ncaCount == 0) throw new IOException("No NCA files were found in the selected archive.");
+        if (archive.ncas.isEmpty()) throw new ImportError(compressed ? R.string.import_err_compressed : R.string.import_err_no_nca);
+        return archive;
     }
 
-    private static File copyEntry(FileDescriptor fd, long fileSize, File outputDir, Entry entry, CopyProgress progress) throws IOException {
-        if (entry.size > outputDir.getUsableSpace())
-            throw new IOException("Not enough free space to read " + entry.name + " from the archive.");
-        File out = new File(outputDir, entry.name);
-        byte[] buffer = new byte[1 << 20];
-        try (OutputStream stream = new FileOutputStream(out)) {
-            long remaining = entry.size, offset = entry.offset;
-            long reported = 0;
-            if (progress != null) progress.update(0, entry.size);
-            while (remaining > 0) {
-                int length = (int)Math.min(buffer.length, remaining);
-                readAt(fd, offset, buffer, length, fileSize, entry.name);
-                stream.write(buffer, 0, length);
-                offset += length;
-                remaining -= length;
-                long done = entry.size - remaining;
-                if (progress != null && (done - reported >= (16L << 20) || remaining == 0)) {
-                    progress.update(done, entry.size);
-                    reported = done;
-                }
-            }
-        } catch (IOException e) {
-            if (out.exists()) out.delete();
-            throw e;
+    /** The NCA's first 0xC00 bytes (its header, still encrypted): enough to tell two copies of one NCA apart. */
+    static byte[] readHeader(ParcelFileDescriptor descriptor, Archive archive, Entry nca) throws IOException {
+        return readAt(descriptor.getFileDescriptor(), nca.offset, (int) Math.min(nca.size, 0xc00), archive.fileSize, "NCA header");
+    }
+
+    /** Tickets are tiny: they are copied out for the title keys. */
+    static void copyTicket(ParcelFileDescriptor descriptor, Archive archive, File outputDir, Entry ticket) throws IOException {
+        if (!outputDir.isDirectory() && !outputDir.mkdirs()) throw new IOException("Could not create import working folder.");
+        if (ticket.size > (1 << 20)) throw new IOException(ticket.name + " is too large to be a ticket.");
+        byte[] data = readAt(descriptor.getFileDescriptor(), ticket.offset, (int) ticket.size, archive.fileSize, ticket.name);
+        try (OutputStream out = new FileOutputStream(new File(outputDir, ticket.name))) {
+            out.write(data);
         }
-        return out;
+    }
+
+    /** The size of the picked file; -1 when the provider hands out a stream that cannot be read at an offset. */
+    static long seekableSize(ParcelFileDescriptor descriptor) {
+        try {
+            return sizeOf(descriptor.getFileDescriptor());
+        } catch (IOException e) {
+            return -1;
+        }
+    }
+
+    private static long sizeOf(FileDescriptor fd) throws IOException {
+        try {
+            long end = Os.lseek(fd, 0, android.system.OsConstants.SEEK_END);  // (a pipe or socket: ESPIPE)
+            if (end < 0) throw new IOException("Could not read the selected file.");
+            return end;
+        } catch (ErrnoException e) {
+            throw new IOException("Could not read the selected file: " + e.getMessage(), e);
+        }
     }
 
     private static Fs readFs(FileDescriptor fd, long start, long limit, String expected) throws IOException {

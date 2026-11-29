@@ -1,5 +1,10 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE  /* funopen64 (bionic exposes it under __USE_BSD) */
+#endif
 #include <jni.h>
 #include <dirent.h>
+#include <errno.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <setjmp.h>
 #include <stdio.h>
@@ -107,6 +112,44 @@ static int verify_romfs_samples(nca_section_ctx_t *section) {
     return 1;
 }
 
+/* A read-only FILE* over [base, base + size) of an open descriptor: an NCA inside a picked NSP/XCI is read where it
+ * lies, with no copy of it (a base game NCA is ~13 GB). The descriptor stays the caller's; closing the stream frees
+ * only the cookie. */
+typedef struct { int fd; int64_t base, size, pos; } fd_slice_t;
+
+static int slice_read(void *cookie, char *buf, int n) {
+    fd_slice_t *s = cookie;
+    if (n <= 0 || s->pos >= s->size) return 0;
+    if ((int64_t)n > s->size - s->pos) n = (int)(s->size - s->pos);
+    ssize_t got;
+    do got = pread(s->fd, buf, (size_t)n, (off_t)(s->base + s->pos)); while (got < 0 && errno == EINTR);
+    if (got < 0) return -1;
+    s->pos += got;
+    return (int)got;
+}
+
+static fpos64_t slice_seek(void *cookie, fpos64_t off, int whence) {
+    fd_slice_t *s = cookie;
+    int64_t target = whence == SEEK_SET ? (int64_t)off : whence == SEEK_CUR ? s->pos + (int64_t)off :
+                     whence == SEEK_END ? s->size + (int64_t)off : -1;
+    if (target < 0) { errno = EINVAL; return -1; }
+    s->pos = target;  /* (past the end reads 0 bytes, as a file does) */
+    return (fpos64_t)target;
+}
+
+static int slice_close(void *cookie) { free(cookie); return 0; }
+
+static FILE *open_slice(int fd, int64_t base, int64_t size) {
+    if (fd < 0 || base < 0 || size <= 0) return NULL;
+    fd_slice_t *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->fd = fd, s->base = base, s->size = size;
+    FILE *f = funopen64(s, slice_read, NULL, slice_seek, slice_close);
+    if (!f) { free(s); return NULL; }
+    setvbuf(f, NULL, _IOFBF, 256 * 1024);
+    return f;
+}
+
 static jstring result(JNIEnv *env, const char *text) {
     return (*env)->NewStringUTF(env, text);
 }
@@ -187,12 +230,11 @@ static int nca_is_patch(const nca_header_t *header) {
 }
 
 JNIEXPORT jint JNICALL
-Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeNcaKind(JNIEnv *env, jclass cls, jstring path, jstring keys) {
+Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeNcaKindFd(JNIEnv *env, jclass cls, jint fd, jlong offset, jlong size, jstring keys) {
     (void)cls;
-    const char *p = (*env)->GetStringUTFChars(env, path, NULL);
     const char *k = (*env)->GetStringUTFChars(env, keys, NULL);
     int kind = -2;
-    FILE *f = p ? fopen(p, "rb") : NULL, *kf = k ? fopen(k, "rb") : NULL;
+    FILE *f = open_slice(fd, offset, size), *kf = k ? fopen(k, "rb") : NULL;
     if (f && kf) {
         hactool_ctx_t tool = {0};
         int keys_ok = guarded_keys(&tool.settings, kf);
@@ -217,35 +259,30 @@ Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeNcaKind(JNIEnv *env, 
     }
     if (f) fclose(f);
     if (kf) fclose(kf);
-    if (p) (*env)->ReleaseStringUTFChars(env, path, p);
     if (k) (*env)->ReleaseStringUTFChars(env, keys, k);
     return kind;
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeExtractNca(
-        JNIEnv *env, jclass cls, jstring nca_path, jstring keys_path, jstring ticket_dir,
-        jstring exefs_path, jstring romfs_path, jint mode, jstring base_path, jboolean image) {
+Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeExtractNcaFd(
+        JNIEnv *env, jclass cls, jint nca_fd, jlong nca_offset, jlong nca_size, jstring keys_path, jstring ticket_dir,
+        jstring exefs_path, jstring romfs_path, jint mode, jint base_fd, jlong base_offset, jlong base_size, jboolean image) {
     (void)cls;
-    const char *nca_name = (*env)->GetStringUTFChars(env, nca_path, NULL);
     const char *keys_name = (*env)->GetStringUTFChars(env, keys_path, NULL);
     const char *tickets_name = (*env)->GetStringUTFChars(env, ticket_dir, NULL);
     const char *exefs_name = (*env)->GetStringUTFChars(env, exefs_path, NULL);
     const char *romfs_name = (*env)->GetStringUTFChars(env, romfs_path, NULL);
-    const char *base_name = base_path ? (*env)->GetStringUTFChars(env, base_path, NULL) : NULL;
-    if (!nca_name || !keys_name || !tickets_name || !exefs_name || !romfs_name || (base_path && !base_name)) {
-        if (nca_name) (*env)->ReleaseStringUTFChars(env, nca_path, nca_name);
+    if (!keys_name || !tickets_name || !exefs_name || !romfs_name) {
         if (keys_name) (*env)->ReleaseStringUTFChars(env, keys_path, keys_name);
         if (tickets_name) (*env)->ReleaseStringUTFChars(env, ticket_dir, tickets_name);
         if (exefs_name) (*env)->ReleaseStringUTFChars(env, exefs_path, exefs_name);
         if (romfs_name) (*env)->ReleaseStringUTFChars(env, romfs_path, romfs_name);
-        if (base_name) (*env)->ReleaseStringUTFChars(env, base_path, base_name);
         return result(env, "ERROR|Could not read import paths.");
     }
 
     char answer[256] = "ERROR|NCA extraction failed.";
     FILE *key_file = fopen(keys_name, "rb");
-    FILE *nca_file = fopen(nca_name, "rb");
+    FILE *nca_file = open_slice(nca_fd, nca_offset, nca_size);
     if (!key_file || !nca_file) {
         snprintf(answer, sizeof(answer), "ERROR|Could not open %s.", !key_file ? "prod.keys" : "NCA file");
         if (key_file) fclose(key_file);
@@ -372,7 +409,7 @@ Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeExtractNca(
     FILE *base_file = NULL;
     int base_ready = 0;
     if (mode == 2) {
-        base_file = base_name ? fopen(base_name, "rb") : NULL;
+        base_file = open_slice(base_fd, base_offset, base_size);
         if (!base_file) {
             snprintf(answer, sizeof(answer), "ERROR|The base game NCA is required for the update.");
             fclose(nca_file);
@@ -466,11 +503,9 @@ free_base_keys:
 free_titlekeys:
     if (tool.settings.known_titlekeys.titlekeys) free(tool.settings.known_titlekeys.titlekeys);
 done:
-    (*env)->ReleaseStringUTFChars(env, nca_path, nca_name);
     (*env)->ReleaseStringUTFChars(env, keys_path, keys_name);
     (*env)->ReleaseStringUTFChars(env, ticket_dir, tickets_name);
     (*env)->ReleaseStringUTFChars(env, exefs_path, exefs_name);
     (*env)->ReleaseStringUTFChars(env, romfs_path, romfs_name);
-    if (base_name) (*env)->ReleaseStringUTFChars(env, base_path, base_name);
     return result(env, answer);
 }

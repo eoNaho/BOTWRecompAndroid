@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- NSP/XCI import: dialogs and the launcher's stage text. Other languages fall back to English until translated. -->
+<resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
+    <string name="import_stage_reading">Reading the selected game archives...</string>
+    <string name="import_stage_extracting">Extracting game data; this can take several minutes...</string>
+    <string name="import_stage_extracting_update">Extracting the game with its update applied; this can take several minutes...</string>
+    <string name="import_stage_dlc">Installing the DLC from the same files...</string>
+    <string name="import_stage_copying">Copying %1$s: its file provider cannot be read in place...</string>
+
+    <string name="import_err_unrecognized">Unrecognized file. Expected an NSP or XCI game container.</string>
+    <string name="import_err_no_secure">The XCI has no secure partition.</string>
+    <string name="import_err_compressed">This file is compressed (NSZ/XCZ) and cannot be read directly. Decompress it to NSP/XCI first (for example with the NSZ tool).</string>
+    <string name="import_err_no_nca">No NCA files were found in the selected archive.</string>
+    <string name="import_err_no_keys">Choose your prod.keys first. It will be kept in the app\'s private storage.</string>
+    <string name="import_err_storage">The app\'s game-data storage is unavailable.</string>
+    <string name="import_err_workdir">Could not create temporary import storage.</string>
+    <string name="import_err_open">Android could not open %1$s.</string>
+    <string name="import_err_header">Could not read an NCA header in %1$s. Check header_key in prod.keys and the selected archive.</string>
+    <string name="import_err_no_base">The base game NSP/XCI is required, including when installing an update.</string>
+    <string name="import_err_multi_base">More than one base game was found (%1$s). Select only one.</string>
+    <string name="import_err_multi_update">More than one update was found (%1$s). Select only one update version.</string>
+    <string name="import_err_no_update">No BOTW update was found in the selected files. The previous game was kept.</string>
+    <string name="import_err_space">Not enough free space for extraction and the game image. Estimated additional space: %1$s; available: %2$s.</string>
+    <string name="import_err_space_copy">%1$s cannot be read in place and would need %2$s of free space to be copied first; available: %3$s. Copy it to local storage and select it there.</string>
+    <string name="import_err_key">prod.keys is missing %1$s.</string>
+    <string name="import_err_rights">The matching title ticket is missing.</string>
+    <string name="import_err_extract">Could not extract the selected game.</string>
+    <string name="import_err_incomplete">The selected game and update did not produce a complete ExeFS and RomFS.</string>
+    <string name="import_err_exe_incomplete">The extracted game executable is incomplete.</string>
+    <string name="import_err_version">The extracted game version is not supported.</string>
+    <string name="import_err_update_is_100">The selected update produced the 1.0.0 executable. The previous game was kept.</string>
+    <string name="import_err_romfs_mismatch">The extracted RomFS does not match the game executable, or is incomplete.</string>
+    <string name="import_err_stage">Could not stage the extracted game files.</string>
+    <string name="import_err_install">Could not move the finished game data into its installation folder.</string>
+
+    <string name="import_err_dlc_space">Not enough free space for the DLC image.</string>
+    <string name="import_err_dlc_rights">The matching DLC ticket is missing.</string>
+    <string name="import_err_dlc_extract">Could not extract the DLC.</string>
+    <string name="import_err_dlc_image">The DLC image was not written.</string>
+    <string name="import_err_dlc_unlock_only">This archive contains the F002 unlock. First install the larger DLC pack (F001).</string>
+    <string name="import_err_no_dlc">The archive does not contain the BOTW DLC pack 01007EF00011F001.</string>
+    <string name="import_dlc_unlock_installed">DLC F001 is already installed. The app makes both DLCs available; the F002 file does not need a separate installation.</string>
+    <string name="import_dlc_done">DLC installed. Use an updated game version (1.6.0 or newer) to access both DLCs.</string>
+</resources>
