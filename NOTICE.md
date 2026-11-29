@@ -17,3 +17,20 @@ are in `third_party/hactool`.
 
 `Lossless.dll` (Lossless Scaling for Windows, proprietary) is never in this repository or in any APK: the player supplies
 their own copy, and the app reads its shaders at run time.
+
+**Ideas and layouts from [totk-android](https://github.com/AurelioB/totk-android)** (AurelioB, MIT): the 3D reverb and the
+auxiliary buffer in `runtime/services/audio_reverb3d.inc` are adapted from its `games/totk/runtime/audio_reverb.c` and
+`audio_mixer.c` (Copyright (c) 2026 MacNativeGames contributors, MIT), whose reverb network is based on Ryujinx.Audio's
+Reverb3d (Copyright (c) Ryujinx Team and Contributors, MIT).
+
+**From [peanuts-native](https://github.com/igawa6/peanuts-native)** (MIT, Copyright (c) seedds, Swap2-Native contributors,
+EddizEge): the lock test in `runtime/native.c` (`lock_without_acquire`, native mode) is a C port of its
+`dm/tools/patch_nso.py` `acquire_lock_sites`.
+
+**From [Savage Wind Recomp](https://github.com/Revivedx/SavageWindRecomp)** (MIT, Copyright (c) 2026 Revivedx and the
+Savage Wind Recomp contributors; Copyright (c) 2026 Peiikai): the low bits of 16 / 8-bit integer colour targets on Mali
+(`rt_kind_key` in `runtime/nvn/vulkan/exec.c` and the narrow outputs in `runtime/nvn/maxwell/translate.c`) follow its
+commit 9950b9e (branch `mali-fixes`, StonedEdge).
+
+**From Swap2-Native's Banana Native** (MIT): the write-fault run in `runtime/platform/android.c` (`wt_frun`) follows its
+`fault_run` (6624426f).

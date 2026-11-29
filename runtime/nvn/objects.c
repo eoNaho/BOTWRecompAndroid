@@ -1,4 +1,5 @@
 // NVN objects, builders, and state objects (everything except command recording).
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -7,6 +8,7 @@
 #include "../settings.h"
 #include "../framepace.h"
 #include "nvn.h"
+#include "vulkan/watchdog.h"
 
 void renderer_sync(void);
 
@@ -286,6 +288,7 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     uint64_t t0 = plat_now_ns();
     extern void vk_tl(const char *what, uint64_t a, uint64_t b);  // (vulkan/exec.c: LARECOMP_FRAME_TIMELINE)
     vk_tl("game: SyncWait begin (fence id, submission)", sync_of(A(0))->lseq, sync_of(A(0))->seq);
+    WdMark wd_mark = vk_wd_enter(WD_G_SYNCWAIT, sync_of(A(0))->lseq);  // (freeze watchdog: the waits inside show on top of it)
     kernel_blocking_begin();  // (a long wait: core 0 to the game's other threads, kernel.c)
     if (vk_async_on()) {  // the render thread's translation of the fence first (vulkan/async.c)
         if (flush || whole) vk_async_drain();
@@ -320,16 +323,39 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     // Only once the world has been on screen for a while (LAG_SETTLE frames, the pause menu and map counting): with the
     // lag on from the start, some ponds stayed white for the whole session, and turned on later in play they were right
     // (2026-10-28, POCO F7 Ultra; issue #43 on an Adreno 740) - the water's colour taken once, while loading, from a GPU
-    // result the lag made a frame old. So each load (the save, a fast travel) runs its first seconds without it.
+    // result the lag made a frame old. So each load (the save, a fast travel) ran its first 300 frames without it - and
+    // on a slower GPU those were ~12 s at 17-20 fps after every load (#465, Adreno 825). Re-checked 2026-11-17 on the
+    // POCO with the player's save on the Plateau tower, looking down at the ruins' pond: right with the lag on from
+    // the start too (the write-back fixes since), the same as with 300. Now 30 frames, a second.
+    // Away from the world for 45 frames in a row before that: closing the pause menu, the game is unpaused while
+    // its screen is still up (framepace_on_title for a few frames), and each menu cost the next 300 frames their lag -
+    // ~12 s at ~26 fps instead of 30 after every menu (#374 #439 #433, POCO F7 Ultra 2026-11-15). A load lasts seconds.
     if (lag > 0 && env_lag < 0) {
-        enum { LAG_SETTLE = 300 };
+        static int LAG_SETTLE = -1;  // (LARECOMP_LAG_SETTLE=<frames>: 300 as before)
+        if (LAG_SETTLE < 0) LAG_SETTLE = getenv("LARECOMP_LAG_SETTLE") ? atoi(getenv("LARECOMP_LAG_SETTLE")) : 30;
+        static int lag_away = -1;  // (LARECOMP_LAG_AWAY=<frames>, 0: as before - an A/B)
+        if (lag_away < 0) lag_away = getenv("LARECOMP_LAG_AWAY") ? atoi(getenv("LARECOMP_LAG_AWAY")) : 45;
         extern uint64_t vk_scene_frame(void), renderer_present_count(void);
-        static uint64_t world_since;
+        static uint64_t world_since, away_since;
         uint64_t now = renderer_present_count(), seen = vk_scene_frame();
         bool world = !framepace_on_title() && seen && (now - seen < 20 || framepace_in_menu());
-        if (!world) world_since = 0;
-        else if (!world_since) world_since = now;
-        if (!world_since || now - world_since < LAG_SETTLE) lag = 0;
+        if (!world) {
+            if (!away_since) away_since = now;
+            if (world_since && now - away_since >= (uint64_t)lag_away) {
+                LOG("[synclag] off until the world has been back for %d frames (away since frame %llu: title %d, scene "
+                    "%llu frames ago, menu %d)\n", (int)LAG_SETTLE, (unsigned long long)away_since, framepace_on_title(),
+                    (unsigned long long)(seen ? now - seen : 0), framepace_in_menu());
+                world_since = 0;
+            }
+        } else {
+            away_since = 0;
+            if (!world_since) world_since = now;
+        }
+        if (!world_since || !world || now - world_since < (uint64_t)LAG_SETTLE) lag = 0;
+        static bool was_on;
+        if ((lag > 0) != was_on && (was_on = lag > 0))
+            LOG("[synclag] on at frame %llu (the world back since frame %llu)\n", (unsigned long long)now,
+                (unsigned long long)world_since);
     }
     extern int vk_ab(const char *what);
     int ab = vk_ab("synclag");
@@ -383,6 +409,7 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     else renderer_wait_seq(sync_of(A(0))->seq);  // only the submission that holds this fence
 #ifdef __ANDROID__
     kernel_blocking_end();
+    vk_wd_leave(wd_mark);
     vk_tl("game: SyncWait end", sync_of(A(0))->lseq, sync_of(A(0))->seq);
     // LARECOMP_LOG_SYNC: waits over a millisecond in the world (frame 1500 on, 40 of them) - how old the fence was,
     // the waits for its translation and its GPU work
@@ -923,7 +950,9 @@ NVN(nvnTextureInitialize) {
     G(uint64_t, A(0), 16) = debug_id;
     RET(1);
 }
+static void slot_retire_pending(void);
 NVN(nvnTextureFinalize) {
+    slot_retire_pending();
     pthread_mutex_lock(&g_live_lock);
     NvnTexture *t = owner_take(A(0));
     pthread_mutex_unlock(&g_live_lock);
@@ -1187,6 +1216,7 @@ NVN(nvnTexturePoolFinalize) {
 #ifdef __ANDROID__
     vk_async_drain();
 #endif
+    slot_retire_pending();
     NvnTexEntry *entries = d->entries;
     for (int i = 0; i < d->count; i++) {
         NvnTexture *t = entries[i].tex;
@@ -1207,8 +1237,10 @@ NVN(nvnTexturePoolGetSize) { RET(G(uint32_t, A(0), 24)); }
 // (vulkan/async.c): the write is queued after them and applied by the render thread in order - the draws submitted
 // before it see the old texture, those after the new one, as on the GPU. It used to wait for the render thread to
 // catch up (vk_async_drain) instead: ~30 times a frame in the overworld, ~1.5 s of every 2 s of the game's threads
-// on a Galaxy Tab A9+ - the game's core 0 held meanwhile (2026-11-13). With the render thread idle it is written at
-// once. Low RAM only for now; LARECOMP_SLOT_DRAIN=1 / 0: the wait, as before / queued.
+// on a Galaxy Tab A9+ (2026-11-13) and ~2,100-2,400 stalls (~1.0-1.2 s of every 2 s) on Mali-G925 - the game's
+// core 0 held meanwhile; on an Adreno 750 (Snapdragon 8 Gen 3, Turnip, 2026-11-18) at 60 fps 44.2 -> 53.4 fps, the GPU
+// idle 4.9 -> 0.9 ms a frame. With the render thread idle it is written at once. Enabled by default on every device
+// (vk_slot_async_default); LARECOMP_SLOT_DRAIN=1 / 0: the wait, as before / queued.
 typedef struct {
     NvnDescPool *d;
     int id;
@@ -1224,20 +1256,29 @@ typedef struct {
 static pthread_mutex_t slot_m = PTHREAD_MUTEX_INITIALIZER;
 static NvnTexture **slot_old;
 static int slot_nold, slot_cap;
+#ifdef __ANDROID__
+static _Atomic int g_slot_drain = -1;
+#endif
 static void slot_retire_pending(void) {  // (the game's thread)
     pthread_mutex_lock(&slot_m);
     int n = slot_nold;
     NvnTexture **v = n ? malloc((size_t)n * sizeof *v) : NULL;
+    if (n && !v) FATAL("nvn: out of memory retiring replaced texture slots\n");
     if (v) memcpy(v, slot_old, (size_t)n * sizeof *v);
     slot_nold = 0;
     pthread_mutex_unlock(&slot_m);
-    for (int i = 0; i < n && v; i++) texture_retire(v[i]);
+    for (int i = 0; i < n; i++) texture_retire(v[i]);
     free(v);
 }
 RT_ON_RESET(slot_old_reset) {  // (every texture goes with the reset)
     pthread_mutex_lock(&slot_m);
-    slot_nold = 0;
+    free(slot_old);
+    slot_old = NULL;
+    slot_nold = slot_cap = 0;
     pthread_mutex_unlock(&slot_m);
+#ifdef __ANDROID__
+    atomic_store_explicit(&g_slot_drain, -1, memory_order_relaxed);
+#endif
 }
 static void slot_apply(void *arg) {
     SlotReg *r = arg;
@@ -1286,14 +1327,16 @@ static void register_texture(Cpu *c) {
     const uint8_t *sw = r.t ? obj_swizzle(A(2)) : NULL;
     if (sw) r.has_sw = true, memcpy(r.sw, sw, 4);
 #ifdef __ANDROID__
-    static int drain = -1;
-    if (drain < 0) {  // (queued on low RAM - the weak phones, vulkan/exec.c vk_low_ram - for now)
-        extern bool vk_low_ram(void);
+    int dr = atomic_load_explicit(&g_slot_drain, memory_order_relaxed);
+    if (dr < 0) {
+        extern bool vk_slot_async_default(void);
         const char *e = getenv("LARECOMP_SLOT_DRAIN");
-        drain = e ? atoi(e) != 0 : !vk_low_ram();
+        dr = e ? (atoi(e) != 0) : !vk_slot_async_default();
+        atomic_store_explicit(&g_slot_drain, dr, memory_order_relaxed);
     }
-    if (!drain) {
+    if (!dr) {
         SlotReg *q = malloc(sizeof *q);
+        if (!q) FATAL("nvn: out of memory queuing texture slot update\n");
         *q = r;
         extern void vk_async_call(void (*fn)(void *), void *arg);
         vk_async_call(slot_apply, q);  // (q freed after it runs)
@@ -1520,6 +1563,8 @@ bool fs_save_pending(void);
 static pthread_mutex_t bg_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t bg_cv = PTHREAD_COND_INITIALIZER;
 static bool bg_paused;  // (bg_m)
+// (vulkan/watchdog.c: a game stopped in the background is not a freeze; no lock, the waiting thread holds bg_m)
+bool nvn_background_paused(void) { return __atomic_load_n(&bg_paused, __ATOMIC_RELAXED); }
 void nvn_background(bool on) {
     static int enabled = -1;
     if (enabled < 0) enabled = !getenv("LARECOMP_BG_PAUSE") || atoi(getenv("LARECOMP_BG_PAUSE"));

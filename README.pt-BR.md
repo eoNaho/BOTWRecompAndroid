@@ -14,7 +14,7 @@ O projeto parte do motor do **[LAS Recomp](https://github.com/peiikai/LASRecomp)
 > [!WARNING]
 > **Beta.** Testado principalmente em um celular (POCO F7 Ultra, Adreno 830, driver Mesa Turnip). O desempenho e a
 > compatibilidade variam entre aparelhos; espere bugs, sobretudo em GPUs ainda não testadas fisicamente. Veja as
-> [notas da 0.4.3-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.4.3-beta) e as
+> [notas da 0.5.3-beta](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.5.3-beta) e as
 > [notas de desenvolvimento](docs/BOTW-PORT.md).
 
 ## Plataforma suportada
@@ -65,6 +65,53 @@ Windows, Linux e macOS podem continuar sendo usados como ambientes de desenvolvi
   economia de RAM ligada.
 - **0.4.3:** a geração de quadros pede ao Android a taxa de tela de que precisa (60 fps x 2: 120 Hz) e passa a
   funcionar em telas rápidas que o Android deixava a 60 Hz; o menu diz quando nenhum quadro gerado cabe.
+- **0.4.4:** velocidade normal logo depois de um menu (antes ficava ~12 s mais lento depois de cada um), sem ficar
+  muito tempo a 20 fps depois de um engasgo, geração de quadros em GPUs sem descritores nulos (Mali) e um botão
+  para importar o Lossless.dll.
+- **0.4.5:** shaders liberados ao reiniciar o jogo e, na Mali e nas outras GPUs não Adreno, depois de minutos sem
+  uso (#450); FXAA e FSR 1 mais leves; relógio do modo Nativo certo nos MediaTek; o áudio auxiliar e a reverberação
+  3D do jogo (vindos do TOTKDroid).
+- **0.4.6:** a água que perdia a colisão depois de um tempo (#296), velocidade normal 1 s depois de carregar em
+  vez de 10 (#465), controles de toque escondidos por um sensor de digital (#477), sem fechar com os vídeos ou o
+  arquivo da DLC faltando ou danificado, travas mais seguras no modo Nativo na 1.0.0 / 1.6.0, filtro bilinear em
+  GPUs Mali que não o têm para alguns formatos, e pré-aquecimento de pipelines opcional.
+- **0.4.7:** o mapa e o minimapa escuros com a Economia de RAM ligada (#471 #478), a opção Vídeo > Sombras,
+  Taxa de quadros 40 / 45 pela maior taxa da tela, menos esperas por shaders (os urgentes primeiro, um cache da
+  tradução), slots de textura na Mali sem esperas, e um relatório de travamento no log (#401).
+- **0.4.8:** correções para threads do jogo que podiam esperar para sempre (esperas com prazo resistem a uma
+  mudança de hora, uma espera cancelada não parece mais uma trava obtida), um relatório de travamento que mostra
+  onde está a thread principal do jogo (#401), slots de textura sem esperas em toda GPU, e o trabalho de compute
+  na Mali encadeado sem barreiras a mais.
+- **0.4.9:** Configurações > Turnos por núcleo como no Switch (experimental, desligado), para o travamento
+  depois de alguns minutos (#401); um relatório de travamento mais completo; aspecto Livre em telas mais
+  quadradas que 16:9 (#474); e as constantes dos shaders na Mali copiadas só onde mudam.
+- **0.4.10:** uma correção para o travamento depois de alguns minutos na Mali e no driver de fábrica da
+  Qualcomm (#401): o que os shaders gravam volta para a memória do jogo palavra por palavra, sem desfazer o
+  que o próprio jogo escreveu.
+- **0.4.11:** num Adreno 6xx com 8 GB de RAM ou menos, o Automático deixa a memória do jogo fora da GPU, e o
+  jogo não fecha mais depois de alguns minutos por falta de memória na GPU (#520); um pipeline que falha por
+  falta de memória é criado de novo em vez de ficar perdido.
+- **0.4.12:** Configurações > Controles > **Eixos do giroscópio do controle**, para controles cujo giroscópio
+  informa os eixos em outra ordem (#511, #521); **Esperar a tela (FIFO)** na tela inicial, ligado por padrão no
+  Adreno 7xx, onde a imagem congelava enquanto o jogo seguia (#367); o grupo do minimapa em cima não sobe e desce
+  mais nos santuários (#261); Mali: menos mapeamentos de memória criados pelo rastreio de escrita e alvos inteiros de
+  16 / 8 bits desenhados certo; PRs #507, #537 e #480.
+- **0.4.13:** uma correção para o travamento depois de alguns minutos de luta na Mali (#401): o que os shaders gravam
+  volta para a memória do jogo palavra por palavra, sem desfazer o que o próprio jogo escreveu, agora também nas Malis
+  sem a arena de memória global; Mali: leitura direta da imagem desenhada no Automático (#549), render passes
+  clássicos nos drivers r49+ (PR #534) e texturas comprimidas decodificadas em 4 threads (PR #531).
+- **0.5.0:** amiibo (#181): um leitor virtual - com a runa amiibo ativa, toque de novo no botão da runa (ou abra o
+  menu) e escolha a figura em Configurações > Controles > amiibo; cada figura dá seus itens uma vez por dia, e os dados
+  do Lobo Link ficam salvos. Menus: as listas rolam com o dedo, e as configurações do overlay ficam recolhidas.
+- **0.5.1:** um crash com os alvos da Pedra Sheikah (Magnesis, câmera) num ator que já tinha sumido (#415, #596;
+  correção do SavageWindRecomp); o movimento dos controles Nintendo no Android (eixos, relógio, viés do giroscópio;
+  PR #545); o mapa centralizado em 16:9 em telas estreitas, opcional (PR #574); Mali: a thread de espera da GPU ligada
+  por padrão (PR #466). O código do jogo precisa ser compilado de novo uma vez.
+- **0.5.2:** mods de código (#390): mods com pasta `exefs` (patches IPS do código do jogo e módulos extras como o
+  `subsdk6`) agora funcionam, nos modos Recompilado e Nativo - por exemplo, a tradução árabe que forma o próprio texto;
+  mais um crash com os alvos da Pedra Sheikah coberto (#401). O código do jogo precisa ser compilado de novo uma vez.
+- **0.5.3:** Compatibilidade do driver > **Profundidade de 16 bits (sombras)**: D16, D32 ou D24. O Automático dos
+  Huawei Maleoon agora é D24 em vez de D32, que deixava cenas inteiras escuras (#516; o 920C da #240 recusa D16 e D32).
 - **Problemas conhecidos:** a grama baixa só aparece de perto; reflexos da água podem acompanhar a câmera; o fundo
   do menu de pausa pode ficar preto no driver padrão da Qualcomm; Link pode piscar no primeiro golpe no modo nativo;
   a chuva cai mais devagar que no console.
@@ -135,7 +182,8 @@ Para o Passe de Expansão, abra **Mais opções de importação > Importar Passe
 pode ser importado sozinho. Use o jogo na versão 1.6.0 ou mais recente. **Apagar prod.keys salvo** remove a cópia das
 chaves armazenada pelo app.
 
-Atualizar da 0.2.x para a 0.4.3-beta não exige recompilar o código do jogo. Os shaders são compilados novamente uma
+Atualizar para a 0.5.3-beta a partir da 0.5.2 não exige compilar o código do jogo; de versões anteriores, exige uma
+vez (a tela inicial pede). Os shaders são compilados novamente uma
 vez, então os primeiros minutos podem ter travadinhas. Para relatar um problema, abra uma
 [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) com celular, GPU, driver, versão do jogo e um log de
 **Configurações > Arquivos > Salvar um arquivo de log**.

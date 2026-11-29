@@ -17,6 +17,8 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -63,6 +65,7 @@ void *ui_metal_device(void);
 bool vk_frame_begin(const float clear[4]);
 void vk_frame_end(const char *shot_path);
 void *vk_frame_cmd(void);
+bool vk_rendering_active(void);
 bool vk_imgui_backend_init(void);
 void vk_imgui_backend_shutdown(void);
 uint64_t vk_imgui_texture_rgba(const void *rgba, int w, int h);
@@ -541,6 +544,33 @@ void launcher_restart_app(void) {
     android_call("restartApp");
 }
 
+// Video > Frame generation > Import Lossless.dll: the system's file picker, a copy into the app's files
+// (BOTWRecompAndroidActivity importLsfgDll), then nativeLsfgImported - the result for the menu
+extern "C" void vk_fg_dll_imported(void);  // (vulkan/lsfg/lsfg_present.c)
+static std::string g_lsfg_msg;  // (g_lock)
+void launcher_pick_lsfg_dll(void) { android_call("pickLsfgDll"); }
+std::string launcher_lsfg_import_msg(void) {
+    pthread_mutex_lock(&g_lock);
+    std::string m = g_lsfg_msg;
+    pthread_mutex_unlock(&g_lock);
+    return m;
+}
+extern "C" JNIEXPORT void JNICALL Java_com_botwrecompandroid_BOTWRecompAndroidActivity_nativeLsfgImported(JNIEnv *env, jclass,
+                                                                                                        jint result, jstring detail) {
+    const char *t = env->GetStringUTFChars(detail, NULL);
+    std::string d = t ? t : "";
+    if (t) env->ReleaseStringUTFChars(detail, t);
+    char msg[700];
+    if (result == 0) snprintf(msg, sizeof msg, tr("Lossless.dll imported: %s"), d.c_str());
+    else if (result == 1) msg[0] = 0;
+    else snprintf(msg, sizeof msg, tr("That didn't work: %s"), d.c_str());
+    fprintf(stderr, "[lsfg] import: %s\n", result == 0 ? d.c_str() : result == 1 ? "cancelled" : msg);
+    if (result == 0) vk_fg_dll_imported();
+    pthread_mutex_lock(&g_lock);
+    g_lsfg_msg = msg;
+    pthread_mutex_unlock(&g_lock);
+}
+
 static void android_call_int(const char *method, int v) {  // (one int argument)
     JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
     jobject act = (jobject)SDL_GetAndroidActivity();
@@ -596,16 +626,22 @@ static bool android_copy_document(const std::string &uri, const std::string &dst
 // (BOTWRecompAndroidActivity pickLogFolder / openLog), where a file manager can open it - Android/data/ is out of its reach
 extern "C" void android_log_file(bool on);
 extern "C" bool vk_adreno_8xx(const char *name);  // (Driver compatibility's Automatic: runtime/nvn/vulkan/device.c)
+extern "C" bool vk_adreno_7xx(const char *name);  // (the present mode's Automatic, #367)
 extern "C" bool vk_turnip_heap_on(int setting);
 extern "C" bool vk_inplace_auto(void);  // (Automatic's in-place reads / LRZ for this GPU: vulkan/device.c, LARECOMP_A730)
 extern "C" bool vk_lrz_auto(void);
+extern "C" bool vk_turnip_heap_ram_off(void);  // (an Adreno 6xx with 8 GB or less: #520)
 extern "C" bool vk_lrz_at_start(void);
+extern "C" bool vk_dyn_render_supported(void);
+extern "C" bool vk_dyn_render_auto(void);
+extern "C" bool vk_dyn_render_at_start(void);
 extern "C" const char *vk_driver_env_at_start(void);
 extern "C" bool vk_heap_file_possible(void);
 extern "C" const char *vk_gpu_name(void);
 extern "C" const char *vk_driver_rejected(void);  // (runtime/nvn/vulkan/android_driver.c)
 extern "C" const char *vk_driver_desc(void);      // (its own name and version: runtime/nvn/vulkan/device.c)
 extern "C" bool vk_driver_is_turnip(void);
+extern "C" bool vk_driver_is_mali(void);
 extern "C" const char *vk_gpu_desc(void);  // ("Adreno (TM) 830 - Turnip")
 static std::string g_log_folder;  // its name ("Download/BOTWRecomp"), "" with none
 static bool g_log_folder_read;
@@ -888,7 +924,8 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_botwrecompandroid_BOTWRecompAndroi
 // The DLC (Settings > DLC; BOTWRecompAndroidActivity importDlc): its image built as romfs.bin is, at
 // <1.0.0's data root>/dlc/aoc.bin (services/fs.c fs_aoc_image), the movies loose in dlc/romfs (hle/movie.c)
 static std::string g_dlc_msg;  // (g_lock) the last install's result
-extern "C" const char *fs_aoc_image(void);  // (runtime/services/fs.c: the DLC image, NULL when not set up)
+extern "C" const char *fs_aoc_image(void);  // (runtime/services/fs.c: the DLC image, NULL when not set up or damaged)
+extern "C" bool fs_aoc_damaged(char *why, size_t why_size);  // (a DLC file there that can't be used)
 static bool g_dlc_failed, g_dlc_busy;
 static std::atomic<float> g_dlc_frac{-1};
 static std::string dlc_dir(void) {
@@ -1623,7 +1660,7 @@ static ImGuiKey launcher_pad_key(Uint8 b) {
 static void launcher_pad_open_all(void) {
     int n = 0;
     SDL_JoystickID *ids = SDL_GetGamepads(&n);
-    for (int i = 0; ids && i < n; i++) SDL_OpenGamepad(ids[i]);
+    for (int i = 0; ids && i < n; i++) if (input_pad_usable(ids[i])) SDL_OpenGamepad(ids[i]);
     SDL_free(ids);
 }
 
@@ -1632,6 +1669,7 @@ static bool launcher_pad_event(const SDL_Event &e) {
     ImGuiIO &io = ImGui::GetIO();
     switch (e.type) {
     case SDL_EVENT_GAMEPAD_ADDED:
+        if (!input_pad_usable(e.gdevice.which)) return true;  // (a fingerprint sensor, #477)
         SDL_OpenGamepad(e.gdevice.which);
         io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
         return true;
@@ -1838,7 +1876,9 @@ static void prelaunch_tab(float sc) {
                                   "ones on the others."));
         ImGui::Text(tr("This GPU: %s"), vk_gpu_desc());
         if (!vk_driver_is_turnip())
-            ImGui::TextDisabled("%s", tr("These options are for Turnip: the driver in use takes the safer paths anyway."));
+            ImGui::TextDisabled("%s", tr(vk_driver_is_mali()
+                ? "These options are for Turnip: on Mali only draw-target reads in place and dynamic rendering apply."
+                : "These options are for Turnip: the driver in use takes the safer paths anyway."));
         ImGui::Spacing();
         ImGui::Text("%s", tr("Game memory on the GPU (Turnip)"));
         changed |= tri("heap", &g_settings.gpu_heap, vk_turnip_heap_on(-1));  // (any Turnip that places it)
@@ -1847,6 +1887,9 @@ static void prelaunch_tab(float sc) {
                                   "runs at about half the frame rate (15 fps instead of 35 on an Adreno 830). Automatic: on "
                                   "wherever Turnip can map it - without it an Adreno 7xx shows no text. Applies when the "
                                   "game starts."));
+        if (vk_driver_is_turnip() && vk_turnip_heap_ram_off())  // (vulkan/device.c: #520)
+            ImGui::TextDisabled("%s", tr("Automatic is off on this phone: an Adreno 6xx with 8 GB of RAM or less runs out of "
+                                      "GPU memory with it after a few minutes, and the game closes."));
         ImGui::Spacing();
         changed |= ImGui::Checkbox(tr("Game memory through a shared file (experimental)"), &g_settings.heap_file);
         ImGui::TextDisabled("%s", tr("For GPUs where the option above can't work (Mali, Xclipse): the game's memory is shared "
@@ -1856,17 +1899,52 @@ static void prelaunch_tab(float sc) {
         if (!vk_heap_file_possible())
             ImGui::TextDisabled("%s", tr("This driver can't export its memory: the option does nothing here."));
         ImGui::Spacing();
-        ImGui::Text("%s", tr("Draw-target reads in place (Turnip)"));
-        changed |= tri("inplace", &g_settings.inplace_reads, vk_inplace_auto());
+        ImGui::Text("%s", tr("Draw-target reads in place"));
+        changed |= tri("inplace", &g_settings.inplace_reads, vk_inplace_auto() || vk_driver_is_mali());  // (Mali: #549)
         ImGui::TextDisabled("%s", tr("On: decals and effects read the image they draw on as it is, the fastest way. Off: a copy "
                                   "of it each time, slower (fewer fps) but by the Vulkan rules. Automatic: on for Adreno 8xx "
-                                  "GPUs, off for the others. Applies when the game starts."));
+                                  "and Mali GPUs, off for the others. Applies when the game starts."));
         ImGui::Spacing();
         ImGui::Text("%s", tr("Turnip low-resolution Z (LRZ)"));
         changed |= tri("lrz", &g_settings.turnip_lrz, vk_lrz_auto());
         ImGui::TextDisabled("%s", tr("Turnip's early depth test, a little faster. Off can fix missing or broken drawing on "
                                   "some Adreno GPUs. Automatic: on for Adreno 8xx GPUs, off for the others. Applies when "
                                   "BOTWRecompAndroid restarts."));
+        ImGui::Spacing();
+        ImGui::Text("%s", tr("Wait for the screen (FIFO)"));  // (settings.h present_fifo, vulkan/device.c present_mode)
+        changed |= tri("fifo", &g_settings.present_fifo, vk_adreno_7xx(vk_gpu_name()));
+        ImGui::TextDisabled("%s", tr("On: each finished frame waits for the screen to show it. Off: a newer frame replaces "
+                                  "one still waiting, a little smoother. Turn it on if the picture freezes for seconds "
+                                  "while the sound and the game go on. Automatic: on for Adreno 7xx GPUs, off for the "
+                                  "others. Applies when the game starts."));
+        ImGui::Spacing();
+        ImGui::Text("%s", tr("16-bit depth (shadows)"));  // (settings.h depth16, vulkan/textures.c depth16)
+        {
+            ImGui::PushID("depth16");
+            changed |= ImGui::RadioButton(tr("Automatic"), &g_settings.depth16, -1);
+            ImGui::SameLine();
+            changed |= ImGui::RadioButton("D16", &g_settings.depth16, 0);
+            ImGui::SameLine();
+            changed |= ImGui::RadioButton("D32", &g_settings.depth16, 1);
+            ImGui::SameLine();
+            changed |= ImGui::RadioButton("D24", &g_settings.depth16, 2);
+            ImGui::PopID();
+        }
+        ImGui::TextDisabled("%s", tr("How the game's 16-bit depth (its shadow maps) is kept: D16 as on the Switch, or D32 or "
+                                  "D24 for drivers that reject D16. Automatic: D24 on Huawei Maleoon GPUs (D32 where D24 can't be), D16 elsewhere. "
+                                  "Try another one if shadows or whole scenes look dark, or if the game closes as it opens. "
+                                  "Applies when the game starts."));
+        ImGui::Spacing();
+        ImGui::Text("%s", tr("Dynamic rendering"));  // (settings.h dyn_render, vulkan/device.c)
+        if (!vk_dyn_render_supported()) ImGui::BeginDisabled();
+        changed |= tri("dynrender", &g_settings.dyn_render, vk_dyn_render_auto());
+        if (!vk_dyn_render_supported()) ImGui::EndDisabled();
+        ImGui::TextDisabled("%s", tr("On: draws begin passes without building render-pass objects. Off: uses classic "
+                                  "render passes instead, avoiding driver memory churn on newer Mali drivers. Automatic: "
+                                  "off on ARM Mali r49 and newer, on for other drivers that support it. Applies when "
+                                  "BOTWRecompAndroid restarts."));
+        if (!vk_dyn_render_supported())
+            ImGui::TextDisabled("%s", tr("This driver doesn't support dynamic rendering: classic render passes are always used."));
         ImGui::Spacing();
         ImGui::Text("%s", tr("Driver variables"));  // (#227: g_settings.driver_env, vulkan/device.c)
         ImGui::SetNextItemWidth(-FLT_MIN);
@@ -1876,7 +1954,9 @@ static void prelaunch_tab(float sc) {
                                   "spaces. Leave it empty unless a guide for your phone tells you which ones. Applies when "
                                   "BOTWRecompAndroid restarts."));
         bool lrz_now = g_settings.turnip_lrz < 0 ? vk_lrz_auto() : g_settings.turnip_lrz != 0;
-        if (lrz_now != vk_lrz_at_start() || strcmp(g_settings.driver_env, vk_driver_env_at_start())) {  // (read once, at the start)
+        bool dr_now = vk_dyn_render_supported() && (g_settings.dyn_render < 0 ? vk_dyn_render_auto() : g_settings.dyn_render != 0);
+        if (lrz_now != vk_lrz_at_start() || dr_now != vk_dyn_render_at_start() ||
+            strcmp(g_settings.driver_env, vk_driver_env_at_start())) {  // (read once, at the start)
             ImGui::Text("%s", tr("Restart BOTWRecompAndroid to apply it."));
             ImGui::SameLine();
             ImGui::PushID("lrz");  // (the driver's own Restart now may be showing too)
@@ -2015,6 +2095,8 @@ static void prelaunch_tab(float sc) {
         bool failed = g_dlc_failed, dbusy = g_dlc_busy;
         pthread_mutex_unlock(&g_lock);
         bool have = fs_aoc_image() != NULL;
+        char damaged_why[128];
+        bool damaged = fs_aoc_damaged(damaged_why, sizeof damaged_why);  // (the game then runs without the DLC)
         ImGui::PushTextWrapPos(0);
         ImGui::TextDisabled("%s", tr("The Expansion Pass - The Master Trials and The Champions' Ballad - for game versions "
                                      "1.6.0, 1.8.2 and 1.9.0. Choose the folder with your own DLC's extracted romfs: the "
@@ -2022,6 +2104,11 @@ static void prelaunch_tab(float sc) {
                                      "one is only the Ballad's unlock and isn't needed. The DLC isn't included with "
                                      "BOTWRecompAndroid."));
         ImGui::Text("%s", tr(have ? "Installed." : "Not installed."));
+        if (damaged) {
+            ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "%s", tr("The DLC's file is damaged or incomplete. The game runs "
+                                                                  "without it: reinstall it with Install DLC, or Remove DLC."));
+            ImGui::TextDisabled("%s", damaged_why);
+        }
         float f = g_dlc_frac;
         if (dbusy && f >= 0) ImGui::Text(tr("Installing the DLC... %d%%"), (int)(f * 100));
         if (dbusy || g_busy) ImGui::BeginDisabled();
@@ -2031,7 +2118,7 @@ static void prelaunch_tab(float sc) {
             pthread_mutex_unlock(&g_lock);
             android_call("pickDlcFolder");  // (then importDlc -> nativeBuildDlc -> nativeDlcDone)
         }
-        if (have) {
+        if (have || damaged) {
             ImGui::SameLine();
             if (ImGui::Button(tr("Remove DLC"))) {
                 remove_tree(dlc_dir());
@@ -2143,7 +2230,10 @@ extern "C" void launcher_run(const char *root) {
     ImGui_ImplMetal_Init(dev);
 #else
     ImGui_ImplSDL3_InitForVulkan(win);
-    vk_imgui_backend_init();
+    if (!vk_imgui_backend_init()) {
+        fprintf(stderr, "FATAL: ImGui Vulkan backend init failed\n");
+        exit(EXIT_FAILURE);
+    }
 #endif
     ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_Manual, NULL, 0);  // (controllers: launcher_pad_event)
     launcher_pad_open_all();
@@ -2280,7 +2370,7 @@ extern "C" void launcher_run(const char *root) {
             // the backend (manual mode, no gamepads of its own) clears HasGamepad every frame, and ImGui then drops the
             // controller presses launcher_pad_event fed in and turns gamepad navigation off: set it again while a
             // controller is connected
-            if (SDL_HasGamepad()) io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+            if (input_pad_present()) io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
             ImGui::NewFrame();
 
             ImVec2 ds = io.DisplaySize;
@@ -2863,7 +2953,8 @@ extern "C" void launcher_run(const char *root) {
                 exit(0);
             }
 #else
-            ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), (VkCommandBuffer)vk_frame_cmd());
+            if (vk_rendering_active())
+                ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), (VkCommandBuffer)vk_frame_cmd());
             bool shot = shot_at && ++frame == shot_at;
             vk_frame_end(shot ? getenv("LARECOMP_SHOT_PATH") ? getenv("LARECOMP_SHOT_PATH") : "build/launcher.png" : NULL);
             if (shot) exit(0);

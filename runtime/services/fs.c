@@ -4,9 +4,11 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "../benchmark_perf.h"
 #include "../mods.h"
 #include "../hle.h"
 #include "../ipc.h"
@@ -536,8 +538,10 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
         if (!b) { resp->result = MAKE_RESULT(2, 6001); break; }
         if (size > b->size) size = b->size;
         plat_write_prepare(b->addr, size);  // (pread into pages write tracking made read-only: EFAULT)
+        uint64_t bench_read_t = bench_clock();
         ssize_t n = st->plain ? pread(st->fd, (uint8_t *)(uintptr_t)b->addr, size, (off_t)off)
                               : romfs_read(st->fd, (uint8_t *)(uintptr_t)b->addr, size, off);
+        bench_io_done(BP_FILE_NS, BP_FILE_BYTES, bench_read_t, n > 0 ? (uint64_t)n : 0);
         if (n < 0) LOG("[fs] storage read failed at %llx: %s\n", off, strerror(errno));
         if (st->plain || R->dlc) break;
         {
@@ -604,7 +608,7 @@ static Service *open_romfs_storage(void) {
 // (LARECOMP_AOC_IMAGE=<path> for tests). The game mounts it as aoc: (nn::fs::MountAddOnContent ->
 // OpenDataStorageByDataId) once aoc:u lists both packs (services/misc.c).
 #define AOC_DATA_ID 0x01007EF00011F001ull
-const char *fs_aoc_image(void) {
+static const char *aoc_path(void) {
     static char path[1100];
     const char *e = getenv("LARECOMP_AOC_IMAGE");
     char root[1024];
@@ -612,7 +616,41 @@ const char *fs_aoc_image(void) {
     else if (rt_version_root(100, root, sizeof root)) snprintf(path, sizeof path, "%s/dlc/aoc.bin", root);
     else return NULL;
     struct stat sb;
-    return !stat(path, &sb) && sb.st_size > 0 ? path : NULL;
+    return !stat(path, &sb) ? path : NULL;
+}
+
+// The DLC's image checked as the main romfs.bin is (its header against its size): a copy that stopped early kept its
+// header, and listing the DLC's packs anyway had the game's SDK abort 1 s after OpenDataStorageByDataId failed (#472,
+// aoc.bin with 0.00 of its 1.39 GB). Remembered per size and time, as the launcher asks every frame.
+static bool aoc_state(const char **path, char *why, size_t why_size) {
+    static char seen[1100], reason[128];
+    static off_t seen_size = -1;
+    static time_t seen_time;
+    static bool ok;
+    const char *p = aoc_path();
+    struct stat sb;
+    if (!p || stat(p, &sb)) return false;
+    if (strcmp(seen, p) || seen_size != sb.st_size || seen_time != sb.st_mtime) {
+        snprintf(seen, sizeof seen, "%s", p);
+        seen_size = sb.st_size, seen_time = sb.st_mtime;
+        reason[0] = 0;
+        ok = romfs_image_ok(p, reason, sizeof reason);
+        if (!ok) LOG("[fs] the DLC's data (%s) is incomplete or damaged: %s\n", p, reason);
+    }
+    *path = p;
+    if (why && why_size) snprintf(why, why_size, "%s", reason);
+    return ok;
+}
+
+const char *fs_aoc_image(void) {  // NULL when not set up, or damaged (fs_aoc_damaged)
+    const char *p;
+    return aoc_state(&p, NULL, 0) ? p : NULL;
+}
+
+// A DLC file there that can't be used: why (for the launcher, which says so and offers Install/Remove).
+bool fs_aoc_damaged(char *why, size_t why_size) {
+    const char *p;
+    return aoc_path() && !aoc_state(&p, why, why_size);
 }
 
 static Service *open_aoc_storage(void) {
@@ -681,7 +719,9 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         IpcBuf *b = out_buf(req, 0);
         if ((uint64_t)size > b->size) size = (int64_t)b->size;
         plat_write_prepare(b->addr, size);
+        uint64_t bench_read_t = bench_clock();
         ssize_t n = pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, off);
+        bench_io_done(BP_FILE_NS, BP_FILE_BYTES, bench_read_t, n > 0 ? (uint64_t)n : 0);
         if (strstr(f->path, "savedata")) {
             LOG("[save] read %s off %lld size %lld -> guest %llx\n", f->path, (long long)off, (long long)size, (unsigned long long)b->addr);
         }

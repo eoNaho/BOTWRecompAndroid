@@ -13,6 +13,7 @@
 #include "settings.h"
 #include "hle.h"
 #include "kernel.h"
+#include "benchmark_perf.h"
 
 const char *g_romfs_dir;
 const char *g_romfs_link;
@@ -36,7 +37,12 @@ static void module_init(Cpu *c, Module *m) {
 }
 
 static void rtld_init_sdk(Cpu *c) { module_init(c, &g_modules[1]); }
-static void rtld_init_main(Cpu *c) { module_init(c, &g_modules[0]); }
+static void rtld_init_main(Cpu *c) {
+    // (code mods' modules first, as the Switch's rtld runs the modules after main before it: runtime/codemods.h)
+    for (int i = 2; i < g_nmodules; i++)
+        if (g_modules[i].init || g_modules[i].init_array_sz) module_init(c, &g_modules[i]);
+    module_init(c, &g_modules[0]);
+}
 
 // Newer SDKs (BOTW 1.8.2's) also take x4, called if nnMain returns, before nninitFinalizeSdkModule and nnosQuickExit:
 // the finalizers of what x3 set up - DT_FINI, else the fini_array backwards (SavageWindRecomp, MIT)
@@ -147,6 +153,7 @@ void backend_clear_window(void);      // a black frame while the game is down
 void audio_stop(void);                // services/audio.c: its threads read guest memory the renderer's reset may free
 
 static void reboot_idle(void) {  // (main thread, while guest threads stop) keep the window alive
+    if (bench_on()) { extern void benchmark_reboot_poll(void); benchmark_reboot_poll(); }
     SDL_Event e;
     while (SDL_PollEvent(&e))
         if (e.type == SDL_EVENT_QUIT) { LOG("window closed\n"); exit(0); }

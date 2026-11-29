@@ -14,7 +14,7 @@ It is built on the engine of **[LAS Recomp](https://github.com/peiikai/LASRecomp
 > [!WARNING]
 > **Beta.** Tested primarily on one phone (POCO F7 Ultra, Adreno 830, Mesa Turnip driver). Performance and compatibility
 > vary by device; expect bugs, especially on GPUs that have not been tested on physical hardware. See the
-> [0.4.3-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.4.3-beta) and the
+> [0.5.3-beta release notes](https://github.com/mamcjr/BOTWRecompAndroid/releases/tag/v0.5.3-beta) and the
 > [development notes](docs/BOTW-PORT.md) (in Portuguese).
 
 ## Supported platform
@@ -63,6 +63,50 @@ Windows, Linux or macOS may still be used as development hosts with the Android 
   RAM saving chosen in Video (Automatic / On / Off), and Auto output at 720p when RAM saving is on.
 - **0.4.3:** frame generation asks Android for the refresh rate its frames need (60 fps x 2: 120 Hz), so it works
   on fast screens Android kept at 60 Hz; the menu says when no generated frame fits.
+- **0.4.4:** back at full speed right after a menu (~12 s slower after each one before), no long stays at 20 fps
+  after a hitch, frame generation on GPUs without null descriptors (Mali), and an Import Lossless.dll button.
+- **0.4.5:** shaders freed when the game restarts and, on Mali and other non-Adreno GPUs, after minutes unused
+  (#450); a lighter FXAA and FSR 1; Native Mode's clock right on MediaTek phones; the game's auxiliary audio and 3D
+  reverb (ports from TOTKDroid).
+- **0.4.6:** water that lost its collision after a while (#296), back at full speed 1 s after a load instead of
+  10 (#465), touch controls a fingerprint sensor hid (#477), no crash with the movies or the DLC's file missing or
+  damaged, safer locks in Native Mode on 1.0.0 / 1.6.0, bilinear filtering on Mali GPUs that lack it for some
+  formats, and optional pipeline prewarming.
+- **0.4.7:** the dark map and minimap with RAM saving on (#471 #478), a Video > Shadows option, Frame rate 40 / 45
+  from the screen's highest refresh rate, fewer shader stalls (urgent builds first, a translation cache), Mali
+  texture slots without stalls, and a freeze report in the log (#401).
+- **0.4.8:** fixes for game threads that could wait forever (timed waits survive a clock change, a cancelled wait
+  no longer looks like a taken lock), a freeze report that shows where the game's main thread is (#401), texture
+  slots without stalls on every GPU, and Mali compute work chained without extra barriers.
+- **0.4.9:** Settings > Switch-style core turns (experimental, off), for the freeze after a few minutes (#401);
+  a fuller freeze report; Unlocked aspect on screens squarer than 16:9 (#474); and Mali shader constants copied
+  only where they change.
+- **0.4.10:** a fix for the freeze after a few minutes on Mali and Qualcomm's stock driver (#401): what
+  shaders write goes back into the game's memory word by word, without undoing the game's own writes.
+- **0.4.11:** on an Adreno 6xx with 8 GB of RAM or less, Automatic leaves the game's memory off the GPU, so the
+  game no longer closes after a few minutes for lack of GPU memory (#520); a pipeline that fails for lack of memory
+  is created again instead of being lost.
+- **0.4.12:** Settings > Controls > **Controller gyro axes** for controllers whose gyroscope reports its axes in
+  another order (#511, #521); **Wait for the screen (FIFO)** on the start screen, on by default for Adreno 7xx, where
+  the picture froze while the game went on (#367); the minimap-at-top group no longer jumps up and down in shrines
+  (#261); Mali: less memory-mapping growth from write tracking and 16 / 8-bit integer targets drawn right; PRs #507,
+  #537 and #480.
+- **0.4.13:** a fix for the freeze after a few minutes of fights on Mali (#401): what shaders write goes back into the
+  game's memory word by word without undoing the game's own writes, now also on Malis without the global-memory
+  arena; Mali: draw-target reads in place on Automatic (#549), classic render passes on r49+ drivers (PR #534) and
+  compressed textures decoded on 4 threads (PR #531).
+- **0.5.0:** amiibo (#181): a virtual reader - with the amiibo rune out, tap the rune button again (or open the menu)
+  and pick a figure in Settings > Controls > amiibo; each figure gives its items once a day, and Wolf Link's data is
+  kept. Menus: lists scroll with a finger, and the overlay's settings fold away.
+- **0.5.1:** a crash with the Sheikah Slate's targets (Magnesis, camera) on an actor that was already gone (#415, #596;
+  SavageWindRecomp's fix); Nintendo controllers' motion on Android (axes, clock, gyro bias; PR #545); an optional
+  centered 16:9 world map on narrow screens (PR #574); Mali: the GPU-progress waiter thread on by default (PR #466).
+  Game code must be built again once.
+- **0.5.2:** code mods (#390): mods with an `exefs` folder (IPS patches for the game's code and extra modules like
+  `subsdk6`) now work, in Recompiled and Native mode - the Arabic translation that shapes its own text, for one; another
+  crash with the Sheikah Slate's targets covered (#401). Game code must be built again once.
+- **0.5.3:** Driver compatibility > **16-bit depth (shadows)**: D16, D32 or D24. Huawei Maleoon's Automatic is now D24
+  instead of D32, which left whole scenes dark (#516; the 920C of #240 rejects D16 and D32).
 - **Known issues:** short grass appears only up close; water reflections can move with the camera; the pause menu
   background can be black on Qualcomm's stock driver; Link may flicker on the first hit in Native Mode; rain falls
   slower than on the console.
@@ -131,8 +175,9 @@ For the Expansion Pass, open **More import options > Import Expansion Pass from 
 only an unlock and cannot be imported alone. Use game version 1.6.0 or newer. **Delete saved prod.keys** removes the
 app's stored copy of the key file.
 
-Updating from 0.2.x to 0.4.3-beta does not require rebuilding game code. Shaders compile again once, so the first
-minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
+Updating to 0.5.3-beta from 0.5.2 needs no game code rebuild; from older versions it does, once (the start screen
+asks for it). Shaders compile
+again once, so the first minutes may stutter. To report a problem, open an [issue](https://github.com/mamcjr/BOTWRecompAndroid/issues) with
 your phone, GPU, driver, game version and a log from **Settings > Files > Save a log file**.
 
 ## Testing on Android (developers)
